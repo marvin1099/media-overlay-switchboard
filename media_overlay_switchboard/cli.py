@@ -12,6 +12,7 @@ import time
 from . import __version__
 from .client import resolve_target_suffix, send_command
 from .config import (
+    BOOL_FIELDS,
     CONFIG_FIELDS,
     INT_FIELDS,
     STRING_FIELDS,
@@ -474,13 +475,21 @@ def _run_config_set(args: argparse.Namespace) -> None:
     key = args.key
     if key not in CONFIG_FIELDS:
         raise ConfigError(f"Unknown config key '{key}'")
+    is_empty = args.value.strip().lower() in ("", "null", "none")
     if key in STRING_FIELDS:
-        parsed = args.value
+        parsed = "" if is_empty else args.value
     elif key in INT_FIELDS:
-        try:
-            parsed = int(args.value)
-        except ValueError as exc:
-            raise ConfigError(f"'{key}' must be an integer") from exc
+        if is_empty:
+            parsed = getattr(Config(), key)
+        else:
+            try:
+                parsed = int(args.value)
+            except ValueError as exc:
+                raise ConfigError(f"'{key}' must be an integer") from exc
+    elif key in BOOL_FIELDS:
+        parsed = parse_config_value(args.value)
+        if parsed is None:
+            parsed = False
     else:
         parsed = parse_config_value(args.value)
     config.set_values({key: parsed})

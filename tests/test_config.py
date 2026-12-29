@@ -58,6 +58,41 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             Config.load()
 
+    def test_load_normalizes_values_from_legacy_config_set(self) -> None:
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "default": {
+                        "text_file": None,
+                        "images_folder": None,
+                        "target_folder": None,
+                        "text_separator": None,
+                        "transparent_width": True,
+                        "text_index": True,
+                        "image_index": False,
+                        "hide_to_tray_no_warn": None,
+                        "no_tray": None,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        config = Config.load()
+
+        self.assertEqual(config.text_file, "")
+        self.assertEqual(config.images_folder, "")
+        self.assertEqual(config.target_folder, "")
+        self.assertEqual(config.text_separator, "")
+        self.assertEqual(config.transparent_width, 1)
+        self.assertEqual(config.text_index, 1)
+        self.assertEqual(config.image_index, 0)
+        self.assertFalse(config.hide_to_tray_no_warn)
+        self.assertFalse(config.no_tray)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))["default"]
+        self.assertEqual(saved["text_file"], "")
+        self.assertEqual(saved["text_index"], 1)
+
     def test_values_are_typed_and_bounded(self) -> None:
         config = Config()
         with self.assertRaises(ConfigError):

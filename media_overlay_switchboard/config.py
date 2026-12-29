@@ -87,6 +87,49 @@ def _read_config_file(config_path: Path) -> dict:
     return data
 
 
+def _normalize_loaded_values(values: dict[str, object]) -> dict[str, object]:
+    """Repair types previously emitted by the permissive config-set parser."""
+    normalized = dict(values)
+
+    for key in STRING_FIELDS:
+        if key not in normalized:
+            continue
+        value = normalized[key]
+        if value is None:
+            normalized[key] = ""
+        elif type(value) is bool:
+            normalized[key] = "1" if value else ""
+        elif type(value) in (int, float):
+            normalized[key] = str(value)
+
+    for key in INT_FIELDS:
+        if key not in normalized:
+            continue
+        value = normalized[key]
+        if type(value) is bool:
+            normalized[key] = int(value)
+        elif value is None:
+            if key == "transparent_width":
+                normalized[key] = DEFAULT_TRANSPARENT_SIZE[0]
+            elif key == "transparent_height":
+                normalized[key] = DEFAULT_TRANSPARENT_SIZE[1]
+            else:
+                normalized[key] = 0
+        elif type(value) is float and value.is_integer():
+            normalized[key] = int(value)
+
+    for key in (*BOOL_FIELDS, "ask_socket"):
+        if key not in normalized:
+            continue
+        value = normalized[key]
+        if value is None and key in BOOL_FIELDS:
+            normalized[key] = False
+        elif type(value) is int and value in (0, 1):
+            normalized[key] = bool(value)
+
+    return normalized
+
+
 def _atomic_write_json(config_path: Path, data: dict) -> None:
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{config_path.name}.", dir=config_path.parent
@@ -193,8 +236,10 @@ class Config:
                     )
                 _atomic_write_json(config_path, data)
 
-            section = data.get(suffix)
+            section_key = suffix
+            section = data.get(section_key)
             if section is None and suffix != "default":
+                section_key = "default"
                 section = data.get("default")
                 cfg._used_fallback = True
             if section is not None:
@@ -202,16 +247,21 @@ class Config:
                     raise ConfigError(
                         f"Config section '{suffix}' must contain a JSON object"
                     )
-                known_values = {
+                raw_values = {
                     key: value for key, value in section.items()
                     if key in _CONFIG_FIELD_SET
                 }
+                known_values = _normalize_loaded_values(raw_values)
                 try:
                     cfg.set_values(known_values)
                 except ConfigError as exc:
                     raise ConfigError(
                         f"Invalid config section '{suffix}': {exc}"
                     ) from exc
+                if known_values != raw_values:
+                    section.update(known_values)
+                    data[section_key] = section
+                    _atomic_write_json(config_path, data)
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)

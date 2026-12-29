@@ -66,9 +66,11 @@ class CliTests(unittest.TestCase):
             contextlib.redirect_stdout(stdout),
         ):
             for key, value in (
+                ("text_file", "null"),
                 ("text_index", "1"),
                 ("text_index", "0"),
                 ("transparent_width", "1"),
+                ("no_tray", "null"),
             ):
                 args = cli.build_parser().parse_args(
                     ["config-set", key, value]
@@ -77,6 +79,8 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(config.text_index, 0)
         self.assertEqual(config.transparent_width, 1)
+        self.assertEqual(config.text_file, "")
+        self.assertFalse(config.no_tray)
 
     def test_single_nondefault_instance_is_selected(self) -> None:
         from pathlib import Path
