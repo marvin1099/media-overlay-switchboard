@@ -3,8 +3,13 @@
 # Otherwise pass all arguments through to the bundled CLI.
 set -eu
 
+ENTRY_NAME="$(basename "$0")"
 HERE="$(dirname "$(readlink -f "$0")")"
 BUNDLE="$HERE/usr/lib/mo-switchboard/mo-switchboard"
+
+if [ "$ENTRY_NAME" = "mo-switchboard-gui" ]; then
+    exec "$BUNDLE" server "$@"
+fi
 
 if [ $# -eq 0 ]; then
     exec "$BUNDLE" server
