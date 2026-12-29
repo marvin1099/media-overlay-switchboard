@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.codeberg.marvin1099.MediaOverlaySwitchboard</id>
+  <name>Media Overlay Switchboard</name>
+  <summary>Control text and image overlays for live streams</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <description>
+    <p>
+      Media Overlay Switchboard writes text and image selections to files
+      that streaming and recording software can display as overlays.
+    </p>
+  </description>
+  <developer id="org.codeberg.marvin1099">
+    <name>Marvin</name>
+  </developer>
+  <url type="homepage">https://codeberg.org/marvin1099/media-overlay-switchboard</url>
+  <launchable type="desktop-id">org.codeberg.marvin1099.MediaOverlaySwitchboard.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>mo-switchboard-cli</binary>
+    <binary>mo-switchboard-gui</binary>
+  </provides>
+  <releases>
+    <release version="0.2.0" date="2026-12-29">
+      <description>
+        <p>Reliability, configuration validation, and packaging improvements.</p>
+      </description>
+    </release>
+  </releases>
+</component>

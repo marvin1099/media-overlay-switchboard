@@ -43,6 +43,7 @@ installed copy.
 | `[gui]` | PySide6 | Status window & tray icon |
 | `[build]` | pyinstaller | Building AppImage |
 | `[all]` | PySide6 + pyinstaller | Everything |
+| `[test]` | pytest | Running the test suite |
 
 > **Note:** Without `[gui]` the CLI works fine — only the optional GUI
 > window is unavailable.  `mo-switchboard-gui` prints a warning and falls
@@ -66,17 +67,22 @@ To build it yourself:
 # ensure build deps are available
 uv tool install --with 'media-overlay-switchboard[all]' .
 
-# build the AppImage
-./build_appimage.sh
+# build a native AppImage
+./build_appimage.sh --arch "$(uname -m)"
+
+# install/update build dependencies without building the image
+./build_appimage.sh --deps-only
 ```
 
 The resulting `.AppImage` is placed in `dist/` and bundles Python, PySide6,
 Pillow, icon, desktop file, and both entry points into a single portable
-executable. Requires `appimagetool` (downloaded automatically) and a working
-Python venv.
+executable. Requires a working Python venv and `appimagetool` on `PATH` or
+provided through `APPIMAGETOOL_PATH`. If the script downloads the tool, set
+`APPIMAGETOOL_SHA256` (and optionally `APPIMAGETOOL_URL`) so the binary is
+verified before execution. Builds are native-architecture only.
 
 **AppImage entry behaviour:**
-- No arguments → starts the GUI server (`mo-switchboard-gui`)
+- No arguments → starts the GUI server
 - Arguments given → passed through to the bundled CLI binary (`mo-switchboard-cli`), e.g.
   ```bash
   ./media-overlay-switchboard-*-x86_64.AppImage server --no-gui --suffix myshow
@@ -274,8 +280,9 @@ The close dialog is also skipped — the window hides immediately.
 
 ## Interactive menu mode
 
-When started with `--no-gui` (or when GUI dependencies are missing),
-the server runs in the background and a terminal menu is displayed:
+When started with `--no-gui` (or when GUI dependencies are missing), the
+server runs in the background and shows its current status in the terminal.
+Type `?` to display the command list:
 
 ```
 MOS [default] — commands
@@ -288,8 +295,8 @@ MOS [default] — commands
   ?                    help
 ```
 
-The current text/image index and placeholder size are shown in the status
-line.  Ctrl+C exits cleanly.
+The current text/image index and placeholder size are shown before each
+prompt. Ctrl+C exits cleanly.
 
 ## Multi-instance
 
@@ -303,8 +310,9 @@ mo-switchboard-cli server --suffix stream-b ...
 mo-switchboard-cli text-next --suffix stream-a   # controls stream-a only
 ```
 
-When multiple instances are running and no `--suffix` is given, the CLI
-behaviour depends on the `ask_socket` config setting:
+When one instance is running, commands without `--suffix` target it. When
+multiple instances are running and no `--suffix` is given, the CLI behaviour
+depends on the `ask_socket` config setting:
 
 | Value | Behaviour |
 |---|---|
@@ -333,6 +341,8 @@ mo-switchboard-cli config-set transparent_height 720
 
 In the GUI, the size is adjustable via spinboxes inside the Image Overlay box.
 In interactive menu mode, use the `sz` command.
+Each dimension must be between 1 and 4096, and the total placeholder is
+limited to 16,777,216 pixels to prevent accidental excessive allocations.
 
 ## Index persistence
 
@@ -370,3 +380,20 @@ All config keys:
 The server also accepts `--text-file`, `--images-folder`, `--target-folder`,
 `--separator`, `--transparent-width`, `--transparent-height`, `--no-tray`,
 `--no-gui` on the command line — these override the config for that session.
+The overrides are not saved when the server exits; settings changed in the GUI
+or interactive menu are saved.
+
+Socket suffixes must begin with a letter or digit and contain only letters,
+digits, `.`, `_` or `-` (up to 64 characters).
+
+## Development checks
+
+Run the regression tests with:
+
+```bash
+uv run --extra test pytest
+```
+
+GitHub Actions runs tests and package-build smoke checks on supported Python
+versions. Codeberg remains the primary source repository; GitHub is used as a
+synchronized mirror and for CI.

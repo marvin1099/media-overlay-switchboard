@@ -16,8 +16,13 @@ appimage=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --appimage)
-            appimage="$2"
-            shift 2
+            shift
+            if [[ $# -eq 0 || "$1" == -* ]]; then
+                echo "Missing path after --appimage" >&2
+                exit 2
+            fi
+            appimage="$1"
+            shift
             ;;
         --help|-h)
             sed -n '/^#/{/^#\!/d;s/^# \?//p;q}' "$0"
