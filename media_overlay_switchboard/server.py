@@ -32,6 +32,10 @@ MAX_REQUEST_BYTES = 1_048_576
 MAX_RESPONSE_BYTES = 8_388_608
 
 
+class ServerInstanceConflict(RuntimeError):
+    """Raised when another process already owns the requested server suffix."""
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -114,7 +118,7 @@ class Server:
         self._persisted_config = persisted_config or copy.copy(config)
 
         # --- state --------------------------------------------------------
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.text_entries: list[tuple[str, str | None]] = []
         self.image_files: list[Path] = []
         self.text_index = 0
@@ -132,7 +136,6 @@ class Server:
         self.text_index = config.text_index if config.text_index is not None else 0
         self.image_index = config.image_index if config.image_index is not None else 0
         self._clamp_indices()
-        self._write_outputs()
 
         # --- window control callback (set by GUI) -------------------------
         self.window_callback: dict[str, callable] | None = None
@@ -245,13 +248,56 @@ class Server:
 
     def persist_config(self, keys: set[str] | None = None) -> None:
         """Persist explicitly changed settings plus the current indices."""
-        for key in keys or ():
-            if not hasattr(self.config, key) or key.startswith("_"):
-                raise ValueError(f"Unknown config key '{key}'")
-            setattr(self._persisted_config, key, getattr(self.config, key))
-        self._persisted_config.text_index = self.text_index
-        self._persisted_config.image_index = self.image_index
-        self._persisted_config.save(self.suffix)
+        with self._lock:
+            candidate = copy.copy(self._persisted_config)
+            for key in keys or ():
+                if not hasattr(self.config, key) or key.startswith("_"):
+                    raise ValueError(f"Unknown config key '{key}'")
+                setattr(candidate, key, getattr(self.config, key))
+            candidate.text_index = self.text_index
+            candidate.image_index = self.image_index
+            candidate.save(self.suffix)
+            self._persisted_config = candidate
+
+    def update_config(self, values: dict[str, object]) -> None:
+        """Apply, reload, and persist config changes as one rollback-safe action."""
+        with self._lock:
+            previous_values = {
+                key: getattr(self.config, key)
+                for key in values
+                if hasattr(self.config, key) and not key.startswith("_")
+            }
+            previous_persisted = copy.copy(self._persisted_config)
+            previous_indices = (self.text_index, self.image_index)
+            changed = False
+            persist_attempted = False
+            try:
+                self.config.set_values(values)
+                changed = True
+                self.reload()
+                persist_attempted = True
+                self.persist_config(set(values))
+            except Exception:
+                if changed:
+                    self.config.set_values(previous_values)
+                    self.text_index, self.image_index = previous_indices
+                    self._persisted_config = previous_persisted
+                    if persist_attempted:
+                        try:
+                            previous_persisted.save(self.suffix)
+                        except Exception as rollback_error:  # noqa: BLE001 - preserve the original failure
+                            logger.error(
+                                "Could not restore persisted config after a failed update: %s",
+                                rollback_error,
+                            )
+                    try:
+                        self.reload()
+                    except Exception as rollback_error:  # noqa: BLE001 - preserve the original failure
+                        logger.error(
+                            "Could not restore overlay state after a failed config update: %s",
+                            rollback_error,
+                        )
+                raise
 
     def reload(self) -> None:
         """Re-read source files and clamp indices (thread-safe)."""
@@ -559,6 +605,8 @@ class Server:
         """Wait for the listener thread to bind or report its startup error."""
         if not self._startup_event.wait(timeout):
             raise TimeoutError("Timed out waiting for the server socket to start")
+        if isinstance(self._startup_error, ServerInstanceConflict):
+            raise self._startup_error
         if self._startup_error is not None:
             raise RuntimeError(f"Could not start server: {self._startup_error}") from self._startup_error
 
@@ -579,7 +627,7 @@ class Server:
                     fcntl.LOCK_EX | fcntl.LOCK_NB,
                 )
             except BlockingIOError as exc:
-                raise RuntimeError(
+                raise ServerInstanceConflict(
                     f"Another server is starting or running with suffix '{self.suffix}'"
                 ) from exc
 
@@ -601,6 +649,8 @@ class Server:
             socket_stat = sock_path.lstat()
             self._socket_identity = (socket_stat.st_dev, socket_stat.st_ino)
             self._socket = listener
+            with self._lock:
+                self._write_outputs()
             self._running = True
             self._startup_event.set()
             logger.info("Server listening on %s", sock_path)

@@ -64,7 +64,10 @@ class ServerTests(unittest.TestCase):
         first_thread.start()
         first.wait_until_ready()
 
-        second = self._make_server("shared")
+        second_target = self.root / "target-second-shared"
+        second_config = Config()
+        second_config.set_values({"target_folder": str(second_target)})
+        second = Server(second_config, "shared")
         second_thread = threading.Thread(target=second.start, daemon=True)
         second_thread.start()
         with self.assertRaises(RuntimeError):
@@ -72,6 +75,7 @@ class ServerTests(unittest.TestCase):
         second_thread.join(timeout=5)
 
         try:
+            self.assertFalse((second_target / "overlay_text.txt").exists())
             self.assertEqual(send_command("shared", "status")["status"], "ok")
         finally:
             first.stop()
@@ -111,6 +115,25 @@ class ServerTests(unittest.TestCase):
         server.stop()
 
         self.assertEqual(Config.load("overrides").text_file, "saved.txt")
+
+    def test_failed_config_reload_rolls_back_active_and_persisted_values(self) -> None:
+        server = self._make_server("config-transaction")
+        previous_target = server.config.target_folder
+        server._persisted_config.save(server.suffix)
+
+        with (
+            patch.object(
+                server,
+                "reload",
+                side_effect=[OSError("target is not writable"), None],
+            ),
+            self.assertRaises(OSError),
+        ):
+            server.update_config({"target_folder": str(self.root / "bad-target")})
+
+        self.assertEqual(server.config.target_folder, previous_target)
+        self.assertEqual(server._persisted_config.target_folder, previous_target)
+        self.assertEqual(Config.load(server.suffix).target_folder, previous_target)
 
 
 if __name__ == "__main__":

@@ -384,7 +384,8 @@ The overrides are not saved when the server exits; settings changed in the GUI
 or interactive menu are saved.
 
 Socket suffixes must begin with a letter or digit and contain only letters,
-digits, `.`, `_` or `-` (up to 64 characters).
+digits, `.`, `_` or `-` (up to 64 characters); the resulting Unix socket path
+must also fit the operating system's path-length limit.
 
 ## Development checks
 

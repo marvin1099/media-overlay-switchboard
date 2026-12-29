@@ -322,15 +322,16 @@ class MainWindow(QMainWindow):
             return
         self._apply_config_change({"target_folder": path})
 
-    def _apply_config_change(self, values: dict[str, object]) -> None:
+    def _apply_config_change(self, values: dict[str, object]) -> bool:
         try:
-            self.server.config.set_values(values)
-            self.server.persist_config(set(values))
-            self.server.reload()
+            self.server.update_config(values)
         except (ConfigError, OSError, ValueError) as exc:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "Could not update overlay", str(exc))
+            self._refresh()
+            return False
         self._refresh()
+        return True
 
     # ---- placeholder size -------------------------------------------------
 
@@ -339,19 +340,13 @@ class MainWindow(QMainWindow):
             "transparent_width": self.spin_width.value(),
             "transparent_height": self.spin_height.value(),
         }
-        try:
-            self.server.config.set_values(values)
-            self.server.persist_config(set(values))
-            self.server.reload()
-        except (ConfigError, OSError, ValueError) as exc:
+        if not self._apply_config_change(values):
             self.spin_width.blockSignals(True)
             self.spin_height.blockSignals(True)
             self.spin_width.setValue(self.server.config.transparent_width)
             self.spin_height.setValue(self.server.config.transparent_height)
             self.spin_width.blockSignals(False)
             self.spin_height.blockSignals(False)
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "Invalid placeholder size", str(exc))
 
     # ---- display update --------------------------------------------------
 

@@ -16,6 +16,7 @@ from .config import get_runtime_dir
 from .defaults import PROJECT_NAME
 
 _SUFFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_MAX_UNIX_SOCKET_PATH_BYTES = 107
 
 
 def validate_suffix(suffix: str) -> str:
@@ -30,7 +31,15 @@ def validate_suffix(suffix: str) -> str:
 
 def get_socket_path(suffix: str) -> Path:
     """Return the absolute socket path for a given *suffix*."""
-    return get_runtime_dir() / f"{PROJECT_NAME}-{validate_suffix(suffix)}.sock"
+    path = get_runtime_dir() / f"{PROJECT_NAME}-{validate_suffix(suffix)}.sock"
+    # Linux sockaddr_un.sun_path is 108 bytes including the trailing NUL.
+    # Keep one byte available for it and count encoded bytes, not characters.
+    if len(os.fsencode(path)) > _MAX_UNIX_SOCKET_PATH_BYTES:
+        raise ValueError(
+            "Unix socket path is too long "
+            f"(maximum {_MAX_UNIX_SOCKET_PATH_BYTES} encoded bytes): {path}"
+        )
+    return path
 
 
 def is_port_alive(socket_path: Path) -> bool:

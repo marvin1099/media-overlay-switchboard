@@ -173,35 +173,48 @@ def _resolve_no_ask(args: argparse.Namespace) -> bool:
 
 def _run_server(args: argparse.Namespace) -> None:
     requested_suffix = _resolve_suffix(args)
-    suffix = find_available_suffix(requested_suffix)
-    config = Config.load(suffix)
-    persisted_config = copy.copy(config)
-    config.update_from_cli(args)
-
-    # import server
-    from .server import Server
-
-    server = Server(
-        config,
-        suffix,
-        persisted_config=persisted_config,
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
     )
+    logger = logging.getLogger("mos")
+    from .server import Server, ServerInstanceConflict
+
+    while True:
+        suffix = find_available_suffix(requested_suffix)
+        config = Config.load(suffix)
+        persisted_config = copy.copy(config)
+        config.update_from_cli(args)
+        server = Server(
+            config,
+            suffix,
+            persisted_config=persisted_config,
+        )
+
+        mode = "no-gui mode" if args.no_gui else "GUI mode"
+        logger.info("Server starting (suffix=%s, %s)", suffix, mode)
+        listener = threading.Thread(target=server.start, daemon=True)
+        listener.start()
+        try:
+            server.wait_until_ready()
+        except ServerInstanceConflict:
+            # Another launch won the race after find_available_suffix().
+            # Re-scan and try the next free suffix without touching its config.
+            continue
+        except (RuntimeError, TimeoutError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(1)
+        break
 
     if args.no_gui:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="[%(asctime)s] %(levelname)s %(message)s",
-            datefmt="%H:%M:%S",
-        )
-        logger = logging.getLogger("mos")
-        logger.info("Server starting (suffix=%s, no-gui mode)", suffix)
         _run_interactive_menu(server, suffix)
     else:
         _run_server_with_gui(server, suffix)
 
 
 def _run_server_with_gui(server, suffix: str) -> None:
-    """Start the server in a background thread and launch the Qt GUI.
+    """Launch the Qt GUI for an already-started server.
 
     Falls back to console-only mode with a warning when PySide6 is
     not installed (no ``[gui]`` extra).
@@ -215,32 +228,8 @@ def _run_server_with_gui(server, suffix: str) -> None:
         )
         print("Install GUI support: pip install 'media-overlay-switchboard[gui]'")
         # fall back to CLI mode
-        logging.basicConfig(
-            level=logging.INFO,
-            format="[%(asctime)s] %(levelname)s %(message)s",
-            datefmt="%H:%M:%S",
-        )
-        logger = logging.getLogger("mos")
-        logger.info("Server starting (suffix=%s, CLI fallback)", suffix)
         _run_interactive_menu(server, suffix)
         return
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="[%(asctime)s] %(levelname)s %(message)s",
-        datefmt="%H:%M:%S",
-    )
-
-    # Run server socket listener in a daemon thread so it exits when the
-    # GUI (main thread) closes.
-    t = threading.Thread(target=server.start, daemon=True)
-    t.start()
-    try:
-        server.wait_until_ready()
-    except (RuntimeError, TimeoutError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        server.stop()
-        raise SystemExit(1)
 
     from .gui import run_gui
 
@@ -252,17 +241,7 @@ def _run_server_with_gui(server, suffix: str) -> None:
 # ---------------------------------------------------------------------------
 
 def _run_interactive_menu(server: object, suffix: str) -> None:
-    """Start the server socket in a background thread and show an
-    interactive menu on the terminal for controlling the overlay."""
-
-    t = threading.Thread(target=server.start, daemon=True)
-    t.start()
-    try:
-        server.wait_until_ready()
-    except (RuntimeError, TimeoutError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        server.stop()
-        raise SystemExit(1)
+    """Show an interactive menu for an already-started server."""
 
     print()
     print("Media Overlay Switchboard  –  interactive mode")
@@ -333,9 +312,7 @@ def _run_interactive_menu(server: object, suffix: str) -> None:
                     print("Usage: sf <path>")
                     continue
                 try:
-                    server.config.set_values({"text_file": arg})
-                    server.persist_config({"text_file"})
-                    server.reload()
+                    server.update_config({"text_file": arg})
                     print("ok")
                 except (ConfigError, OSError, ValueError) as exc:
                     print(f"error: {exc}")
@@ -344,9 +321,7 @@ def _run_interactive_menu(server: object, suffix: str) -> None:
                     print("Usage: si <path>")
                     continue
                 try:
-                    server.config.set_values({"images_folder": arg})
-                    server.persist_config({"images_folder"})
-                    server.reload()
+                    server.update_config({"images_folder": arg})
                     print("ok")
                 except (ConfigError, OSError, ValueError) as exc:
                     print(f"error: {exc}")
@@ -355,9 +330,7 @@ def _run_interactive_menu(server: object, suffix: str) -> None:
                     print("Usage: st <path>")
                     continue
                 try:
-                    server.config.set_values({"target_folder": arg})
-                    server.persist_config({"target_folder"})
-                    server.reload()
+                    server.update_config({"target_folder": arg})
                     print("ok")
                 except (ConfigError, OSError, ValueError) as exc:
                     print(f"error: {exc}")
@@ -369,13 +342,14 @@ def _run_interactive_menu(server: object, suffix: str) -> None:
                     continue
                 try:
                     w, h = arg.split("x", 1)
-                    server.config.set_values(
-                        {"transparent_width": int(w), "transparent_height": int(h)}
+                    server.update_config(
+                        {
+                            "transparent_width": int(w),
+                            "transparent_height": int(h),
+                        }
                     )
-                    server.persist_config({"transparent_width", "transparent_height"})
-                    server.reload()
                     print(f"Placeholder size set to {w}x{h}")
-                except (ConfigError, ValueError, TypeError) as exc:
+                except (ConfigError, OSError, ValueError, TypeError) as exc:
                     print(f"Invalid size: {exc}. Use e.g. 1920x1080")
 
             # desktop entry

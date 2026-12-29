@@ -29,6 +29,17 @@ class SocketUtilsTests(unittest.TestCase):
                 validate_suffix(invalid)
         self.assertEqual(validate_suffix("scene-a_2.v1"), "scene-a_2.v1")
 
+    def test_socket_path_rejects_paths_over_unix_limit(self) -> None:
+        long_runtime_dir = Path("/") / ("r" * 60)
+        with (
+            patch(
+                "media_overlay_switchboard.socket_utils.get_runtime_dir",
+                return_value=long_runtime_dir,
+            ),
+            self.assertRaisesRegex(ValueError, "socket path is too long"),
+        ):
+            get_socket_path("x" * 40)
+
     def test_regular_file_collision_is_not_removed_or_reused(self) -> None:
         path = get_socket_path("default")
         path.write_text("not a socket", encoding="utf-8")
