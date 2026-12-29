@@ -13,6 +13,7 @@ from . import __version__
 from .client import resolve_target_suffix, send_command
 from .config import (
     CONFIG_FIELDS,
+    INT_FIELDS,
     STRING_FIELDS,
     Config,
     ConfigError,
@@ -473,7 +474,15 @@ def _run_config_set(args: argparse.Namespace) -> None:
     key = args.key
     if key not in CONFIG_FIELDS:
         raise ConfigError(f"Unknown config key '{key}'")
-    parsed = args.value if key in STRING_FIELDS else parse_config_value(args.value)
+    if key in STRING_FIELDS:
+        parsed = args.value
+    elif key in INT_FIELDS:
+        try:
+            parsed = int(args.value)
+        except ValueError as exc:
+            raise ConfigError(f"'{key}' must be an integer") from exc
+    else:
+        parsed = parse_config_value(args.value)
     config.set_values({key: parsed})
     config.save(suffix)
     print(f"config.{key} = {parsed!r}")

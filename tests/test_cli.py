@@ -57,6 +57,27 @@ class CliTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("no server", stderr.getvalue())
 
+    def test_config_set_parses_zero_and_one_as_integer_values(self) -> None:
+        config = Config()
+        stdout = io.StringIO()
+        with (
+            patch.object(cli.Config, "load", return_value=config),
+            patch.object(config, "save"),
+            contextlib.redirect_stdout(stdout),
+        ):
+            for key, value in (
+                ("text_index", "1"),
+                ("text_index", "0"),
+                ("transparent_width", "1"),
+            ):
+                args = cli.build_parser().parse_args(
+                    ["config-set", key, value]
+                )
+                cli._run_config_set(args)
+
+        self.assertEqual(config.text_index, 0)
+        self.assertEqual(config.transparent_width, 1)
+
     def test_single_nondefault_instance_is_selected(self) -> None:
         from pathlib import Path
 
