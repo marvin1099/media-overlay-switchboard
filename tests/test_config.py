@@ -93,6 +93,40 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(saved["text_file"], "")
         self.assertEqual(saved["text_index"], 1)
 
+    def test_load_normalizes_legacy_numeric_booleans_and_zero_dimensions(self) -> None:
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "default": {
+                        "text_index": True,
+                        "image_index": False,
+                        "transparent_width": False,
+                        "transparent_height": 0.0,
+                        "no_tray": 1.0,
+                        "ask_socket": 0.0,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        config = Config.load()
+
+        self.assertEqual(config.text_index, 1)
+        self.assertEqual(config.image_index, 0)
+        self.assertEqual(config.transparent_width, 1920)
+        self.assertEqual(config.transparent_height, 1080)
+        self.assertTrue(config.no_tray)
+        self.assertFalse(config.ask_socket)
+
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))["default"]
+        self.assertIs(type(saved["text_index"]), int)
+        self.assertIs(type(saved["image_index"]), int)
+        self.assertIs(type(saved["no_tray"]), bool)
+        self.assertIs(type(saved["ask_socket"]), bool)
+        self.assertEqual(saved["transparent_width"], 1920)
+        self.assertEqual(saved["transparent_height"], 1080)
+
     def test_values_are_typed_and_bounded(self) -> None:
         config = Config()
         with self.assertRaises(ConfigError):

@@ -118,13 +118,21 @@ def _normalize_loaded_values(values: dict[str, object]) -> dict[str, object]:
         elif type(value) is float and value.is_integer():
             normalized[key] = int(value)
 
+    for key, default in (
+        ("transparent_width", DEFAULT_TRANSPARENT_SIZE[0]),
+        ("transparent_height", DEFAULT_TRANSPARENT_SIZE[1]),
+    ):
+        value = normalized.get(key)
+        if type(value) is int and not 1 <= value <= MAX_PLACEHOLDER_DIMENSION:
+            normalized[key] = default
+
     for key in (*BOOL_FIELDS, "ask_socket"):
         if key not in normalized:
             continue
         value = normalized[key]
         if value is None and key in BOOL_FIELDS:
             normalized[key] = False
-        elif type(value) is int and value in (0, 1):
+        elif type(value) in (int, float):
             normalized[key] = bool(value)
 
     return normalized
@@ -258,7 +266,11 @@ class Config:
                     raise ConfigError(
                         f"Invalid config section '{suffix}': {exc}"
                     ) from exc
-                if known_values != raw_values:
+                if any(
+                    type(raw_values[key]) is not type(value)
+                    or raw_values[key] != value
+                    for key, value in known_values.items()
+                ):
                     section.update(known_values)
                     data[section_key] = section
                     _atomic_write_json(config_path, data)
