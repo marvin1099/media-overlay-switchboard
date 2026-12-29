@@ -11,7 +11,7 @@ import signal
 import sys
 from importlib.resources import files
 
-from PySide6.QtCore import Qt, QTimer, QMetaObject, Q_ARG, Slot
+from PySide6.QtCore import QMetaObject, Qt, QTimer, Slot
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,23 +22,24 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
-    QMenu,
 )
 
+from .config import ConfigError
 from .desktop_entry import create_desktop_entry
 from .server import Server
 
 
 def _load_icon() -> QIcon:
     """Load the app icon (SVG rendered via QSvgRenderer, PNG fallback)."""
-    from PySide6.QtCore import QByteArray, QRect
-    from PySide6.QtGui import QPixmap, QPainter, QColor, QBrush, QPen
+    from PySide6.QtCore import QByteArray
+    from PySide6.QtGui import QColor, QPainter, QPixmap
     from PySide6.QtSvg import QSvgRenderer
 
     res = files("media_overlay_switchboard.resources")
@@ -86,6 +87,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.server = server
         self.suffix = suffix
+        self._quitting = False
 
         self.setWindowTitle(f"Media Overlay Switchboard [{suffix}]")
         self.setWindowIcon(_load_icon())
@@ -112,6 +114,7 @@ class MainWindow(QMainWindow):
         scroll_text.setWidgetResizable(True)
         scroll_text.setMinimumHeight(60)
         self.lbl_text = QLabel("No text loaded")
+        self.lbl_text.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_text.setAlignment(Qt.AlignTop)
         self.lbl_text.setWordWrap(True)
         scroll_text.setWidget(self.lbl_text)
@@ -129,6 +132,7 @@ class MainWindow(QMainWindow):
         source_row = QHBoxLayout()
         self.btn_text_file = QPushButton("Select Text File\u2026")
         self.lbl_text_path = QLabel("")
+        self.lbl_text_path.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_text_path.setStyleSheet("color: #888;")
         source_row.addWidget(self.btn_text_file)
         source_row.addWidget(self.lbl_text_path, 1)
@@ -144,6 +148,7 @@ class MainWindow(QMainWindow):
         scroll_image.setWidgetResizable(True)
         scroll_image.setFixedHeight(40)
         self.lbl_image = QLabel("No image loaded")
+        self.lbl_image.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_image.setWordWrap(True)
         self.lbl_image.setAlignment(Qt.AlignTop)
         scroll_image.setWidget(self.lbl_image)
@@ -161,6 +166,7 @@ class MainWindow(QMainWindow):
         source_row2 = QHBoxLayout()
         self.btn_image_folder = QPushButton("Select Images Folder\u2026")
         self.lbl_image_path = QLabel("")
+        self.lbl_image_path.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_image_path.setStyleSheet("color: #888;")
         source_row2.addWidget(self.btn_image_folder)
         source_row2.addWidget(self.lbl_image_path, 1)
@@ -170,11 +176,11 @@ class MainWindow(QMainWindow):
         size_row = QHBoxLayout()
         size_row.addWidget(QLabel("Placeholder size:"))
         self.spin_width = QSpinBox()
-        self.spin_width.setRange(1, 99999)
+        self.spin_width.setRange(1, 4096)
         self.spin_width.setValue(server.config.transparent_width)
         self.spin_width.valueChanged.connect(self._on_size_changed)
         self.spin_height = QSpinBox()
-        self.spin_height.setRange(1, 99999)
+        self.spin_height.setRange(1, 4096)
         self.spin_height.setValue(server.config.transparent_height)
         self.spin_height.valueChanged.connect(self._on_size_changed)
         size_row.addWidget(self.spin_width)
@@ -189,6 +195,7 @@ class MainWindow(QMainWindow):
         target_row = QHBoxLayout()
         self.btn_target_folder = QPushButton("Select Target Folder\u2026")
         self.lbl_target_path = QLabel("")
+        self.lbl_target_path.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_target_path.setStyleSheet("color: #888;")
         target_row.addWidget(self.btn_target_folder)
         target_row.addWidget(self.lbl_target_path, 1)
@@ -262,27 +269,31 @@ class MainWindow(QMainWindow):
     # ---- navigation handlers ---------------------------------------------
 
     def _on_text_prev(self) -> None:
-        self.server.cmd_text_prev()
-        self._refresh()
+        self._run_overlay_action(self.server.cmd_text_prev)
 
     def _on_text_next(self) -> None:
-        self.server.cmd_text_next()
-        self._refresh()
+        self._run_overlay_action(self.server.cmd_text_next)
 
     def _on_text_toggle(self) -> None:
-        self.server.cmd_text_toggle()
-        self._refresh()
+        self._run_overlay_action(self.server.cmd_text_toggle)
 
     def _on_image_prev(self) -> None:
-        self.server.cmd_image_prev()
-        self._refresh()
+        self._run_overlay_action(self.server.cmd_image_prev)
 
     def _on_image_next(self) -> None:
-        self.server.cmd_image_next()
-        self._refresh()
+        self._run_overlay_action(self.server.cmd_image_next)
 
     def _on_image_toggle(self) -> None:
-        self.server.cmd_image_toggle()
+        self._run_overlay_action(self.server.cmd_image_toggle)
+
+    def _run_overlay_action(self, action) -> None:
+        try:
+            response = action()
+            if response.get("status") == "error":
+                raise ValueError(response.get("message", "The operation failed"))
+        except (OSError, ValueError) as exc:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Could not update overlay", str(exc))
         self._refresh()
 
     # ---- source-selection handlers ---------------------------------------
@@ -293,10 +304,7 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        self.server.config.text_file = path
-        self.server.config.save(self.server.suffix)
-        self.server.reload()
-        self._refresh()
+        self._apply_config_change({"text_file": path})
 
     def _on_select_image_folder(self) -> None:
         path = QFileDialog.getExistingDirectory(
@@ -304,10 +312,7 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        self.server.config.images_folder = path
-        self.server.config.save(self.server.suffix)
-        self.server.reload()
-        self._refresh()
+        self._apply_config_change({"images_folder": path})
 
     def _on_select_target_folder(self) -> None:
         path = QFileDialog.getExistingDirectory(
@@ -315,18 +320,38 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        self.server.config.target_folder = path
-        self.server.config.save(self.server.suffix)
-        self.server.reload()
+        self._apply_config_change({"target_folder": path})
+
+    def _apply_config_change(self, values: dict[str, object]) -> None:
+        try:
+            self.server.config.set_values(values)
+            self.server.persist_config(set(values))
+            self.server.reload()
+        except (ConfigError, OSError, ValueError) as exc:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Could not update overlay", str(exc))
         self._refresh()
 
     # ---- placeholder size -------------------------------------------------
 
     def _on_size_changed(self) -> None:
-        self.server.config.transparent_width = self.spin_width.value()
-        self.server.config.transparent_height = self.spin_height.value()
-        self.server.config.save(self.server.suffix)
-        self.server.reload()
+        values = {
+            "transparent_width": self.spin_width.value(),
+            "transparent_height": self.spin_height.value(),
+        }
+        try:
+            self.server.config.set_values(values)
+            self.server.persist_config(set(values))
+            self.server.reload()
+        except (ConfigError, OSError, ValueError) as exc:
+            self.spin_width.blockSignals(True)
+            self.spin_height.blockSignals(True)
+            self.spin_width.setValue(self.server.config.transparent_width)
+            self.spin_height.setValue(self.server.config.transparent_height)
+            self.spin_width.blockSignals(False)
+            self.spin_height.blockSignals(False)
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Invalid placeholder size", str(exc))
 
     # ---- display update --------------------------------------------------
 
@@ -394,7 +419,11 @@ class MainWindow(QMainWindow):
             self.show()
             self.raise_()
 
-    def closeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+    def closeEvent(self, event) -> None:
+        if self._quitting:
+            event.accept()
+            return
+
         if self.server.config.no_tray:
             self.hide()
             event.ignore()
@@ -442,7 +471,7 @@ class MainWindow(QMainWindow):
         elif action[0] == "hide":
             if cb.isChecked():
                 self.server.config.hide_to_tray_no_warn = True
-                self.server.config.save(self.server.suffix)
+                self.server.persist_config({"hide_to_tray_no_warn"})
             self.hide()
             event.ignore()
         else:
@@ -464,7 +493,9 @@ class MainWindow(QMainWindow):
                 "Failed to create desktop entry. See terminal for details.",
             )
 
+    @Slot()
     def _quit_app(self) -> None:
+        self._quitting = True
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
         self.server.stop()

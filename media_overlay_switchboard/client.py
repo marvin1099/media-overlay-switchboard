@@ -3,10 +3,11 @@
 import json
 import socket
 import sys
-from pathlib import Path
 
 from .config import Config
 from .socket_utils import get_socket_path, list_active_sockets
+
+MAX_RESPONSE_BYTES = 8_388_608
 
 
 def send_command(suffix: str, command: str, **kwargs) -> dict:
@@ -16,22 +17,36 @@ def send_command(suffix: str, command: str, **kwargs) -> dict:
     if not sock_path.exists():
         return {"status": "error", "message": f"No server found with suffix '{suffix}'"}
 
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
     try:
-        s.connect(str(sock_path))
-        payload: dict = {"command": command, **kwargs}
-        s.sendall(json.dumps(payload).encode("utf-8"))
-        data = s.recv(65536)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5.0)
+            s.connect(str(sock_path))
+            payload: dict = {"command": command, **kwargs}
+            s.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            # One request is sent per connection. A half-close gives the
+            # server an unambiguous end-of-message while preserving its reply.
+            s.shutdown(socket.SHUT_WR)
+            chunks = []
+            total = 0
+            while True:
+                chunk = s.recv(min(65536, MAX_RESPONSE_BYTES + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    return {
+                        "status": "error",
+                        "message": "Response exceeds the size limit",
+                    }
+                chunks.append(chunk)
+            data = b"".join(chunks)
         if not data:
             return {"status": "error", "message": "Empty response from server"}
         return json.loads(data.decode("utf-8"))
-    except (ConnectionRefusedError, FileNotFoundError) as exc:
+    except (ConnectionRefusedError, FileNotFoundError, TimeoutError, OSError) as exc:
         return {"status": "error", "message": f"Cannot connect to server: {exc}"}
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return {"status": "error", "message": "Invalid JSON response from server"}
-    finally:
-        s.close()
 
 
 def resolve_target_suffix(

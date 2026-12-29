@@ -2,17 +2,23 @@
 # subcommands for server mode, client commands, and config management.
 
 import argparse
+import copy
 import logging
 import os
-import time
 import sys
 import threading
+import time
 
 from . import __version__
 from .client import resolve_target_suffix, send_command
-from .config import Config, parse_config_value
-from .socket_utils import find_available_suffix, list_active_sockets
-
+from .config import (
+    CONFIG_FIELDS,
+    STRING_FIELDS,
+    Config,
+    ConfigError,
+    parse_config_value,
+)
+from .socket_utils import find_available_suffix, list_active_sockets, validate_suffix
 
 # ---------------------------------------------------------------------------
 # Shared argument group for client commands
@@ -22,6 +28,7 @@ _CLIENT_OPTS = argparse.ArgumentParser(add_help=False)
 _CLIENT_OPTS.add_argument(
     "--suffix",
     default=None,
+    type=validate_suffix,
     help='Socket suffix of the target server instance (default: "default")',
 )
 _CLIENT_OPTS.add_argument(
@@ -47,6 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--suffix",
         default=None,
         dest="global_suffix",
+        type=validate_suffix,
         help="Socket suffix (can also be placed after the subcommand)",
     )
     parser.add_argument(
@@ -65,6 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--suffix",
         default=None,
+        type=validate_suffix,
         help="Socket suffix (default: \"default\"). Auto-increments if taken.",
     )
     sp.add_argument(
@@ -163,17 +172,20 @@ def _resolve_no_ask(args: argparse.Namespace) -> bool:
 
 
 def _run_server(args: argparse.Namespace) -> None:
-    suffix = _resolve_suffix(args)
+    requested_suffix = _resolve_suffix(args)
+    suffix = find_available_suffix(requested_suffix)
     config = Config.load(suffix)
+    persisted_config = copy.copy(config)
     config.update_from_cli(args)
-
-    # resolve suffix (auto-increment when already in use)
-    suffix = find_available_suffix(suffix)
 
     # import server
     from .server import Server
 
-    server = Server(config, suffix)
+    server = Server(
+        config,
+        suffix,
+        persisted_config=persisted_config,
+    )
 
     if args.no_gui:
         logging.basicConfig(
@@ -195,7 +207,7 @@ def _run_server_with_gui(server, suffix: str) -> None:
     not installed (no ``[gui]`` extra).
     """
     try:
-        from .gui import run_gui  # noqa: F401 – import check only
+        from .gui import run_gui
     except ImportError as exc:
         print(
             f"Warning: {exc} – GUI not available, falling back to --no-gui.",
@@ -223,6 +235,12 @@ def _run_server_with_gui(server, suffix: str) -> None:
     # GUI (main thread) closes.
     t = threading.Thread(target=server.start, daemon=True)
     t.start()
+    try:
+        server.wait_until_ready()
+    except (RuntimeError, TimeoutError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        server.stop()
+        raise SystemExit(1)
 
     from .gui import run_gui
 
@@ -239,6 +257,12 @@ def _run_interactive_menu(server: object, suffix: str) -> None:
 
     t = threading.Thread(target=server.start, daemon=True)
     t.start()
+    try:
+        server.wait_until_ready()
+    except (RuntimeError, TimeoutError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        server.stop()
+        raise SystemExit(1)
 
     print()
     print("Media Overlay Switchboard  –  interactive mode")
@@ -308,26 +332,35 @@ def _run_interactive_menu(server: object, suffix: str) -> None:
                 if arg is None:
                     print("Usage: sf <path>")
                     continue
-                server.config.text_file = arg
-                server.config.save(server.suffix)
-                server.reload()
-                print("ok")
+                try:
+                    server.config.set_values({"text_file": arg})
+                    server.persist_config({"text_file"})
+                    server.reload()
+                    print("ok")
+                except (ConfigError, OSError, ValueError) as exc:
+                    print(f"error: {exc}")
             elif action in ("si", "set-images-folder"):
                 if arg is None:
                     print("Usage: si <path>")
                     continue
-                server.config.images_folder = arg
-                server.config.save(server.suffix)
-                server.reload()
-                print("ok")
+                try:
+                    server.config.set_values({"images_folder": arg})
+                    server.persist_config({"images_folder"})
+                    server.reload()
+                    print("ok")
+                except (ConfigError, OSError, ValueError) as exc:
+                    print(f"error: {exc}")
             elif action in ("st", "set-target-folder"):
                 if arg is None:
                     print("Usage: st <path>")
                     continue
-                server.config.target_folder = arg
-                server.config.save(server.suffix)
-                server.reload()
-                print("ok")
+                try:
+                    server.config.set_values({"target_folder": arg})
+                    server.persist_config({"target_folder"})
+                    server.reload()
+                    print("ok")
+                except (ConfigError, OSError, ValueError) as exc:
+                    print(f"error: {exc}")
 
             # placeholder size
             elif action in ("sz", "set-size"):
@@ -336,13 +369,14 @@ def _run_interactive_menu(server: object, suffix: str) -> None:
                     continue
                 try:
                     w, h = arg.split("x", 1)
-                    server.config.transparent_width = int(w)
-                    server.config.transparent_height = int(h)
-                    server.config.save(server.suffix)
+                    server.config.set_values(
+                        {"transparent_width": int(w), "transparent_height": int(h)}
+                    )
+                    server.persist_config({"transparent_width", "transparent_height"})
                     server.reload()
                     print(f"Placeholder size set to {w}x{h}")
-                except (ValueError, TypeError):
-                    print("Invalid format. Use e.g. 1920x1080")
+                except (ConfigError, ValueError, TypeError) as exc:
+                    print(f"Invalid size: {exc}. Use e.g. 1920x1080")
 
             # desktop entry
             elif action in ("de", "desktop-entry"):
@@ -416,8 +450,9 @@ def _run_list(_args: object = None) -> None:
 
 
 def _run_client_command(args: argparse.Namespace) -> None:
+    preferred_suffix = getattr(args, "suffix", None) or args.global_suffix
     suffix = resolve_target_suffix(
-        _resolve_suffix(args), no_ask=_resolve_no_ask(args)
+        preferred_suffix, no_ask=_resolve_no_ask(args)
     )
     if suffix is None:
         sys.exit(1)
@@ -434,7 +469,7 @@ def _run_client_command(args: argparse.Namespace) -> None:
     if result.get("status") == "ok" and command == "status":
         _print_status(result)
     elif result.get("status") != "ok":
-        print(f"error: {result.get('message', 'unknown error')}")
+        print(f"error: {result.get('message', 'unknown error')}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -461,25 +496,13 @@ def _print_status(data: dict) -> None:
 def _run_config_set(args: argparse.Namespace) -> None:
     suffix = _resolve_suffix(args)
     config = Config.load(suffix)
-    parsed = parse_config_value(args.value)
     key = args.key
-    if "." in key:
-        parent, child = key.split(".", 1)
-        if not hasattr(config, parent):
-            print(f"error: Unknown config key '{parent}'")
-            sys.exit(1)
-        obj = getattr(config, parent)
-        if not isinstance(obj, dict):
-            print(f"error: '{parent}' is not a dict")
-            sys.exit(1)
-        obj[child] = parsed
-    else:
-        if not hasattr(config, key):
-            print(f"error: Unknown config key '{key}'")
-            sys.exit(1)
-        setattr(config, key, parsed)
+    if key not in CONFIG_FIELDS:
+        raise ConfigError(f"Unknown config key '{key}'")
+    parsed = args.value if key in STRING_FIELDS else parse_config_value(args.value)
+    config.set_values({key: parsed})
     config.save(suffix)
-    print(f"config.{key} = {repr(parsed)}")
+    print(f"config.{key} = {parsed!r}")
 
 
 def _run_config_get(args: argparse.Namespace) -> None:
@@ -488,29 +511,15 @@ def _run_config_get(args: argparse.Namespace) -> None:
     if config._used_fallback:
         print(f"(suffix \"{suffix}\" has no config yet; showing defaults)")
     if args.key:
-        if "." in args.key:
-            parent, child = args.key.split(".", 1)
-            if not hasattr(config, parent):
-                print(f"error: Unknown config key '{parent}'")
-                sys.exit(1)
-            obj = getattr(config, parent)
-            if isinstance(obj, dict):
-                val = obj.get(child, "<not set>")
-            else:
-                val = "<not a dict>"
-            print(f"{args.key} = {repr(val)}")
-        else:
-            if not hasattr(config, args.key):
-                print(f"error: Unknown config key '{args.key}'")
-                sys.exit(1)
-            val = getattr(config, args.key)
-            print(f"{args.key} = {repr(val)}")
+        if args.key not in CONFIG_FIELDS:
+            raise ConfigError(f"Unknown config key '{args.key}'")
+        val = getattr(config, args.key)
+        print(f"{args.key} = {val!r}")
     else:
         print("Configuration:")
-        for key, value in config.__dict__.items():
-            if key.startswith("_"):
-                continue
-            print(f"  {key:25s} = {repr(value)}")
+        for key in CONFIG_FIELDS:
+            value = getattr(config, key)
+            print(f"  {key:25s} = {value!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -530,11 +539,14 @@ def main() -> None:
     args = parser.parse_args()
 
     handler = _COMMAND_MAP.get(args.command)
-    if handler:
-        handler(args)
-    else:
-        # any other command is treated as a client command
-        _run_client_command(args)
+    try:
+        if handler:
+            handler(args)
+        else:
+            # any other command is treated as a client command
+            _run_client_command(args)
+    except (ConfigError, OSError, ValueError) as exc:
+        parser.exit(1, f"error: {exc}\n")
 
 
 if __name__ == "__main__":

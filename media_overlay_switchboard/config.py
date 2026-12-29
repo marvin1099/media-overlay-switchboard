@@ -2,22 +2,48 @@
 # Uses XDG_CONFIG_HOME for persistent JSON config storage.
 # Falls back to ~/.config/<project> when XDG_CONFIG_HOME is unset.
 
+import fcntl
 import json
 import os
+import tempfile
 from pathlib import Path
 
 from .defaults import (
-    PROJECT_NAME,
     DEFAULT_TEXT_SEPARATOR,
     DEFAULT_TRANSPARENT_SIZE,
+    PROJECT_NAME,
 )
+
+STRING_FIELDS = ("text_file", "images_folder", "target_folder", "text_separator")
+BOOL_FIELDS = ("hide_to_tray_no_warn", "no_tray")
+INT_FIELDS = ("transparent_width", "transparent_height", "text_index", "image_index")
+CONFIG_FIELDS = (
+    "text_file",
+    "images_folder",
+    "target_folder",
+    "text_separator",
+    "ask_socket",
+    "transparent_width",
+    "transparent_height",
+    "text_index",
+    "image_index",
+    "hide_to_tray_no_warn",
+    "no_tray",
+)
+_CONFIG_FIELD_SET = frozenset(CONFIG_FIELDS)
+MAX_PLACEHOLDER_DIMENSION = 4096
+MAX_PLACEHOLDER_PIXELS = 16_777_216
+
+
+class ConfigError(ValueError):
+    """Raised when persisted or user-provided configuration is invalid."""
 
 
 def get_config_dir() -> Path:
     """Return the per-project XDG config directory, creating it if needed."""
-    xdg_config = os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")
+    xdg_config = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
     path = Path(xdg_config) / PROJECT_NAME
-    path.mkdir(parents=True, exist_ok=True)
+    path.mkdir(parents=True, mode=0o700, exist_ok=True)
     return path
 
 
@@ -31,8 +57,56 @@ def get_runtime_dir() -> Path:
         path = Path(xdg_runtime) / PROJECT_NAME
     else:
         path = Path.home() / ".cache" / PROJECT_NAME
-    path.mkdir(parents=True, exist_ok=True)
+    path.mkdir(parents=True, mode=0o700, exist_ok=True)
     return path
+
+
+def _config_lock(config_path: Path):
+    """Lock config read/modify/write operations across processes."""
+    lock_path = config_path.with_name(config_path.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_config_file(config_path: Path) -> dict:
+    if not config_path.exists():
+        return {}
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"Invalid JSON in config file {config_path}: {exc}") from exc
+    except OSError as exc:
+        raise ConfigError(f"Cannot read config file {config_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"Config file must contain a JSON object: {config_path}")
+    return data
+
+
+def _atomic_write_json(config_path: Path, data: dict) -> None:
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{config_path.name}.", dir=config_path.parent
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as temp_file:
+            temp_file.write(json.dumps(data, indent=2, ensure_ascii=False))
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_name, config_path)
+        dir_fd = os.open(config_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
 
 
 def parse_config_value(value: str):
@@ -107,50 +181,61 @@ class Config:
         """
         cfg = cls()
         config_path = get_config_dir() / "config.json"
-        if not config_path.exists():
-            cfg._used_fallback = False
-            return cfg
+        lock_fd = _config_lock(config_path)
         try:
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            cfg._used_fallback = False
-            return cfg
+            data = _read_config_file(config_path)
+            if data and not _is_suffixed(data):
+                if _is_legacy_flat(data):
+                    data = {"default": data}
+                else:
+                    raise ConfigError(
+                        f"Config sections must be JSON objects: {config_path}"
+                    )
+                _atomic_write_json(config_path, data)
 
-        # Detect old flat format → migrate to per-suffix
-        if not _is_suffixed(data):
-            _migrate_to_suffixed(data, config_path)
-            data = {suffix: data}
-
-        section = data.get(suffix)
-        if not section:
-            section = data.get("default")
-        cfg._used_fallback = (
-            section is not data.get(suffix)
-            and section is not None
-        )
-        if section and isinstance(section, dict):
-            for key, value in section.items():
-                if hasattr(cfg, key):
-                    setattr(cfg, key, value)
+            section = data.get(suffix)
+            if section is None and suffix != "default":
+                section = data.get("default")
+                cfg._used_fallback = True
+            if section is not None:
+                if not isinstance(section, dict):
+                    raise ConfigError(
+                        f"Config section '{suffix}' must contain a JSON object"
+                    )
+                known_values = {
+                    key: value for key, value in section.items()
+                    if key in _CONFIG_FIELD_SET
+                }
+                try:
+                    cfg.set_values(known_values)
+                except ConfigError as exc:
+                    raise ConfigError(
+                        f"Invalid config section '{suffix}': {exc}"
+                    ) from exc
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
         return cfg
 
     def save(self, suffix: str = "default") -> None:
         """Write the current config under *suffix* to disk."""
+        self.validate()
         config_path = get_config_dir() / "config.json"
+        lock_fd = _config_lock(config_path)
         try:
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            data = {}
-        if not _is_suffixed(data):
-            data = {}
-
-        data[suffix] = {
-            k: v for k, v in self.__dict__.items() if not k.startswith("_")
-        }
-        config_path.write_text(
-            json.dumps(data, indent=2, default=str),
-            encoding="utf-8",
-        )
+            data = _read_config_file(config_path)
+            if data and not _is_suffixed(data):
+                if _is_legacy_flat(data):
+                    data = {"default": data}
+                else:
+                    raise ConfigError(
+                        f"Config sections must be JSON objects: {config_path}"
+                    )
+            data[suffix] = self.to_dict()
+            _atomic_write_json(config_path, data)
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
 
     # ------------------------------------------------------------------
     # CLI override helper
@@ -160,6 +245,7 @@ class Config:
 
         Keys that were *not* provided by the user are left untouched.
         """
+        updates = {}
         for key in (
             "text_file",
             "images_folder",
@@ -172,7 +258,59 @@ class Config:
         ):
             val = getattr(ns, key, None)
             if val is not None:
-                setattr(self, key, val)
+                updates[key] = val
+        self.set_values(updates)
+
+    def set_values(self, values: dict[str, object]) -> None:
+        """Validate and apply a group of known configuration values."""
+        original = {
+            key: getattr(self, key) for key in values if key in _CONFIG_FIELD_SET
+        }
+        try:
+            for key, value in values.items():
+                if key not in _CONFIG_FIELD_SET:
+                    raise ConfigError(f"Unknown config key '{key}'")
+                setattr(self, key, value)
+            self.validate()
+        except Exception:
+            for key, value in original.items():
+                setattr(self, key, value)
+            raise
+
+    def validate(self) -> None:
+        """Validate field types and bounds before using or saving config."""
+        for key in STRING_FIELDS:
+            if type(getattr(self, key)) is not str:
+                raise ConfigError(f"'{key}' must be a string")
+        for key in BOOL_FIELDS:
+            if type(getattr(self, key)) is not bool:
+                raise ConfigError(f"'{key}' must be true or false")
+        if self.ask_socket is not None and type(self.ask_socket) is not bool:
+            raise ConfigError("'ask_socket' must be true, false, or null")
+        for key in INT_FIELDS:
+            value = getattr(self, key)
+            if type(value) is not int:
+                raise ConfigError(f"'{key}' must be an integer")
+            if key in {"text_index", "image_index"} and value < 0:
+                raise ConfigError(f"'{key}' cannot be negative")
+        for key in ("transparent_width", "transparent_height"):
+            value = getattr(self, key)
+            if not 1 <= value <= MAX_PLACEHOLDER_DIMENSION:
+                raise ConfigError(
+                    f"'{key}' must be between 1 and {MAX_PLACEHOLDER_DIMENSION}"
+                )
+        if self.transparent_width * self.transparent_height > MAX_PLACEHOLDER_PIXELS:
+            raise ConfigError(
+                "placeholder image may not exceed "
+                f"{MAX_PLACEHOLDER_PIXELS:,} pixels"
+            )
+
+    def to_dict(self) -> dict:
+        """Return the serializable public config fields."""
+        return {
+            key: getattr(self, key)
+            for key in CONFIG_FIELDS
+        }
 
     # ------------------------------------------------------------------
     # Convenience accessors
@@ -194,10 +332,6 @@ def _is_suffixed(data: dict) -> bool:
     return all(isinstance(v, dict) for v in data.values())
 
 
-def _migrate_to_suffixed(data: dict, config_path: Path) -> None:
-    """Wrap a legacy flat config under the ``"default"`` key."""
-    suffixed = {"default": data}
-    config_path.write_text(
-        json.dumps(suffixed, indent=2, default=str),
-        encoding="utf-8",
-    )
+def _is_legacy_flat(data: dict) -> bool:
+    """Recognize the prior one-level config by its known field names."""
+    return any(key in _CONFIG_FIELD_SET for key in data)

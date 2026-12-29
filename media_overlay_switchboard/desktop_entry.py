@@ -1,10 +1,8 @@
 import os
-import shlex
 import shutil
 import stat
-from pathlib import Path
 from importlib.resources import files as resource_files
-
+from pathlib import Path
 
 DESKTOP_TEMPLATE = """\
 [Desktop Entry]
@@ -14,7 +12,7 @@ Exec={executable}
 Icon=media-overlay-switchboard
 Terminal={terminal}
 Type=Application
-Categories=AudioVideo;Utility;
+Categories=AudioVideo;
 StartupNotify=false
 """
 
@@ -34,7 +32,21 @@ def _get_icon_source() -> Path | None:
 
 
 def _user_data_dir() -> Path:
-    return Path.home() / ".local" / "share"
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+
+
+def _desktop_exec_quote(argument: str) -> str:
+    """Quote one argument using the Desktop Entry Exec field rules."""
+    if any(ord(char) < 32 or ord(char) == 127 for char in argument):
+        raise ValueError("Executable path contains a control character")
+    escaped = (
+        argument.replace("%", "%%")
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+    )
+    return f'"{escaped}"'
 
 
 def _detect_appimage() -> str | None:
@@ -104,7 +116,7 @@ def create_desktop_entry(
             import subprocess
             subprocess.run(
                 ["rsvg-convert", "-o", str(png_dst), str(icon_src)],
-                capture_output=True, timeout=30,
+                capture_output=True, timeout=30, check=False,
             )
             if png_dst.is_file():
                 print(f"Rendered PNG fallback → {png_dst}")
@@ -113,7 +125,7 @@ def create_desktop_entry(
 
     # Determine executable
     if appimage_path:
-        executable = shlex.quote(str(appimage_path))
+        executable = _desktop_exec_quote(str(appimage_path))
     else:
         executable = "mo-switchboard-gui"
 

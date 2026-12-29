@@ -3,11 +3,15 @@
 # overlay_image.png) into the configured target folder whenever
 # something changes.
 
+import copy
+import fcntl
 import json
 import logging
 import os
 import re
 import socket
+import stat
+import tempfile
 import threading
 from pathlib import Path
 
@@ -16,23 +20,76 @@ from PIL import Image
 from .config import Config
 from .defaults import (
     IMAGE_EXTENSIONS,
+    OUTPUT_IMAGE_FILE,
     OUTPUT_TEXT_FILE,
     OUTPUT_TEXT_HTML_FILE,
-    OUTPUT_IMAGE_FILE,
 )
-from .socket_utils import get_socket_path
+from .socket_utils import get_socket_path, is_port_alive
 
 logger = logging.getLogger(__name__)
+
+MAX_REQUEST_BYTES = 1_048_576
+MAX_RESPONSE_BYTES = 8_388_608
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _atomic_replace(path: Path, writer) -> None:
+    """Write one output to a same-directory temporary file, then replace it."""
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp_path = Path(temp_name)
+    try:
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            mode = 0o644
+        with os.fdopen(fd, "wb") as temp_file:
+            os.fchmod(temp_file.fileno(), mode)
+            writer(temp_file)
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 def create_transparent_png(width: int, height: int, output_path: Path) -> None:
     """Write a fully-transparent RGBA PNG to *output_path*."""
-    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    img.save(output_path, "PNG")
+    def write_png(file_obj) -> None:
+        Image.new("RGBA", (width, height), (0, 0, 0, 0)).save(file_obj, "PNG")
+
+    _atomic_replace(output_path, write_png)
+
+
+def _recv_request(conn: socket.socket, max_bytes: int) -> object | None:
+    data = bytearray()
+    while True:
+        chunk = conn.recv(min(65536, max_bytes + 1 - len(data)))
+        if not chunk:
+            if not data:
+                return None
+            return json.loads(data.decode("utf-8"))
+        data.extend(chunk)
+        if len(data) > max_bytes:
+            raise ValueError(f"Message exceeds the {max_bytes}-byte limit")
+        try:
+            return json.loads(data.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # A request is one JSON value on one connection. If the sender
+            # is an older client without a write-half-close, JSON completion
+            # still provides a message boundary.
+            continue
+
+
+def _send_json(conn: socket.socket, payload: dict) -> None:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if len(data) > MAX_RESPONSE_BYTES:
+        data = json.dumps(
+            {"status": "error", "message": "Response exceeds the size limit"}
+        ).encode("utf-8")
+    conn.sendall(data)
 
 
 # ---------------------------------------------------------------------------
@@ -46,9 +103,15 @@ class Server:
     Safe to call from multiple threads – uses a ``threading.Lock``.
     """
 
-    def __init__(self, config: Config, suffix: str = "default") -> None:
+    def __init__(
+        self,
+        config: Config,
+        suffix: str = "default",
+        persisted_config: Config | None = None,
+    ) -> None:
         self.config = config
         self.suffix = suffix
+        self._persisted_config = persisted_config or copy.copy(config)
 
         # --- state --------------------------------------------------------
         self._lock = threading.Lock()
@@ -77,6 +140,10 @@ class Server:
         # --- networking ---------------------------------------------------
         self._socket: socket.socket | None = None
         self._running = False
+        self._startup_event = threading.Event()
+        self._startup_error: Exception | None = None
+        self._instance_lock_fd: int | None = None
+        self._socket_identity: tuple[int, int] | None = None
 
     # ---- source loading --------------------------------------------------
 
@@ -171,10 +238,20 @@ class Server:
         )
 
     def _persist_indices(self) -> None:
-        """Save current indices to config and flush to disk."""
+        """Persist indices without persisting command-line session overrides."""
         self.config.text_index = self.text_index
         self.config.image_index = self.image_index
-        self.config.save(self.suffix)
+        self.persist_config({"text_index", "image_index"})
+
+    def persist_config(self, keys: set[str] | None = None) -> None:
+        """Persist explicitly changed settings plus the current indices."""
+        for key in keys or ():
+            if not hasattr(self.config, key) or key.startswith("_"):
+                raise ValueError(f"Unknown config key '{key}'")
+            setattr(self._persisted_config, key, getattr(self.config, key))
+        self._persisted_config.text_index = self.text_index
+        self._persisted_config.image_index = self.image_index
+        self._persisted_config.save(self.suffix)
 
     def reload(self) -> None:
         """Re-read source files and clamp indices (thread-safe)."""
@@ -199,12 +276,15 @@ class Server:
         text_out = target_path / OUTPUT_TEXT_FILE
         html_out = target_path / OUTPUT_TEXT_HTML_FILE
         if self.text_hidden or not self.text_entries:
-            text_out.write_text("", encoding="utf-8")
-            html_out.write_text("", encoding="utf-8")
+            _atomic_replace(text_out, lambda out: None)
+            _atomic_replace(html_out, lambda out: None)
         else:
             idx = max(0, min(self.text_index, len(self.text_entries) - 1))
             entry_text, entry_colour = self.text_entries[idx]
-            text_out.write_text(entry_text, encoding="utf-8")
+            _atomic_replace(
+                text_out,
+                lambda out: out.write(entry_text.encode("utf-8")),
+            )
 
             # text output – HTML (for OBS Browser source with colour)
             colour = entry_colour or "#FFFFFF"
@@ -232,7 +312,10 @@ class Server:
                 f"<div>{safe_text}</div>",
                 "</body></html>",
             ]
-            html_out.write_text("\n".join(html_lines), encoding="utf-8")
+            _atomic_replace(
+                html_out,
+                lambda out: out.write("\n".join(html_lines).encode("utf-8")),
+            )
 
         # image output
         image_out = target_path / OUTPUT_IMAGE_FILE
@@ -247,8 +330,14 @@ class Server:
             source = self.image_files[idx]
             # Always write RGBA PNG so the overlay doesn't have to guess
             # the source format.
-            img = Image.open(source).convert("RGBA")
-            img.save(image_out, "PNG")
+            def write_image(file_obj) -> None:
+                try:
+                    with Image.open(source) as source_image:
+                        source_image.convert("RGBA").save(file_obj, "PNG")
+                except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                    raise OSError(f"Cannot read image '{source}': {exc}") from exc
+
+            _atomic_replace(image_out, write_image)
 
     # ---- status ----------------------------------------------------------
 
@@ -388,26 +477,23 @@ class Server:
     def _handle_client(self, conn: socket.socket) -> None:
         """Read one JSON command from *conn* and write a JSON response."""
         try:
-            raw = conn.recv(65536)
-            if not raw:
+            conn.settimeout(5.0)
+            msg = _recv_request(conn, MAX_REQUEST_BYTES)
+            if msg is None:
                 return
-            try:
-                msg = json.loads(raw.decode("utf-8"))
-            except json.JSONDecodeError:
-                conn.sendall(
-                    json.dumps({"status": "error", "message": "Invalid JSON"}).encode("utf-8")
+            if not isinstance(msg, dict):
+                _send_json(
+                    conn,
+                    {"status": "error", "message": "Request must be a JSON object"},
                 )
                 return
-
             command = msg.get("command", "")
             response = self._dispatch(command, msg)
-            conn.sendall(json.dumps(response).encode("utf-8"))
-        except Exception as exc:
+            _send_json(conn, response)
+        except Exception as exc:  # noqa: BLE001 - keep request threads isolated
             logger.error("Error handling client: %s", exc)
             try:
-                conn.sendall(
-                    json.dumps({"status": "error", "message": str(exc)}).encode("utf-8")
-                )
+                _send_json(conn, {"status": "error", "message": str(exc)})
             except OSError:
                 pass
         finally:
@@ -428,7 +514,7 @@ class Server:
             "image-show": lambda: self.cmd_image_show(),
             "image-toggle": lambda: self.cmd_image_toggle(),
             "reload": lambda: self.cmd_reload(),
-            "status": lambda: {**{"status": "ok"}, **self.get_status()},
+            "status": lambda: {"status": "ok", **self.get_status()},
             "window-show": lambda: self._window_show(),
             "window-hide": lambda: self._window_hide(),
             "window-toggle": lambda: self._window_toggle(),
@@ -469,31 +555,108 @@ class Server:
 
     # ---- lifecycle ------------------------------------------------------
 
+    def wait_until_ready(self, timeout: float = 5.0) -> None:
+        """Wait for the listener thread to bind or report its startup error."""
+        if not self._startup_event.wait(timeout):
+            raise TimeoutError("Timed out waiting for the server socket to start")
+        if self._startup_error is not None:
+            raise RuntimeError(f"Could not start server: {self._startup_error}") from self._startup_error
+
     def start(self) -> None:
         """Bind the Unix socket and enter the accept-loop (blocks)."""
-        sock_path = get_socket_path(self.suffix)
-        sock_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if sock_path.exists():
-            sock_path.unlink()
-
-        self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._socket.bind(str(sock_path))
-        self._socket.listen(5)
-        self._socket.settimeout(1.0)  # allows polling self._running
-        self._running = True
-        logger.info("Server listening on %s", sock_path)
-
-        while self._running:
+        sock_path: Path | None = None
+        listener: socket.socket | None = None
+        try:
+            sock_path = get_socket_path(self.suffix)
+            sock_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            lock_path = sock_path.with_suffix(".lock")
+            self._instance_lock_fd = os.open(
+                lock_path, os.O_CREAT | os.O_RDWR, 0o600
+            )
             try:
-                conn, _ = self._socket.accept()
-                threading.Thread(
-                    target=self._handle_client, args=(conn,), daemon=True
-                ).start()
-            except socket.timeout:
-                continue
+                fcntl.flock(
+                    self._instance_lock_fd,
+                    fcntl.LOCK_EX | fcntl.LOCK_NB,
+                )
+            except BlockingIOError as exc:
+                raise RuntimeError(
+                    f"Another server is starting or running with suffix '{self.suffix}'"
+                ) from exc
+
+            if sock_path.exists():
+                if is_port_alive(sock_path):
+                    raise RuntimeError(
+                        f"Server socket is already active: {sock_path}"
+                    )
+                if not stat.S_ISSOCK(sock_path.lstat().st_mode):
+                    raise RuntimeError(
+                        f"Refusing to replace non-socket path: {sock_path}"
+                    )
+                sock_path.unlink()
+
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(sock_path))
+            listener.listen(5)
+            listener.settimeout(1.0)
+            socket_stat = sock_path.lstat()
+            self._socket_identity = (socket_stat.st_dev, socket_stat.st_ino)
+            self._socket = listener
+            self._running = True
+            self._startup_event.set()
+            logger.info("Server listening on %s", sock_path)
+        except Exception as exc:  # noqa: BLE001 - report any bind/startup failure
+            self._startup_error = exc
+            self._startup_event.set()
+            if listener is not None:
+                listener.close()
+            if sock_path is not None:
+                self._cleanup_socket(sock_path)
+            self._release_instance_lock()
+            logger.error("Server failed to start: %s", exc)
+            return
+
+        assert sock_path is not None and listener is not None
+        try:
+            while self._running:
+                try:
+                    conn, _ = listener.accept()
+                    threading.Thread(
+                        target=self._handle_client, args=(conn,), daemon=True
+                    ).start()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+        finally:
+            self._running = False
+            try:
+                listener.close()
             except OSError:
-                break
+                pass
+            self._cleanup_socket(sock_path)
+            self._release_instance_lock()
+
+    def _cleanup_socket(self, sock_path: Path) -> None:
+        try:
+            socket_stat = sock_path.lstat()
+        except OSError:
+            return
+        if (
+            stat.S_ISSOCK(socket_stat.st_mode)
+            and self._socket_identity == (socket_stat.st_dev, socket_stat.st_ino)
+        ):
+            try:
+                sock_path.unlink()
+            except OSError:
+                pass
+
+    def _release_instance_lock(self) -> None:
+        if self._instance_lock_fd is not None:
+            try:
+                fcntl.flock(self._instance_lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._instance_lock_fd)
+                self._instance_lock_fd = None
 
     def stop(self) -> None:
         """Signal the server loop to exit and clean up the socket file."""
@@ -501,12 +664,6 @@ class Server:
         if self._socket is not None:
             try:
                 self._socket.close()
-            except OSError:
-                pass
-        sock_path = get_socket_path(self.suffix)
-        if sock_path.exists():
-            try:
-                sock_path.unlink()
             except OSError:
                 pass
 
