@@ -23,7 +23,9 @@ class PackagingTests(unittest.TestCase):
         project_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp_dir:
             app_dir = Path(temp_dir)
-            shutil.copy2(project_root / "AppRun", app_dir / "AppRun")
+            app_run = app_dir / "AppRun"
+            shutil.copy2(project_root / "AppRun", app_run)
+            app_run.chmod(0o755)
             bundle = app_dir / "usr" / "lib" / "mo-switchboard" / "mo-switchboard"
             bundle.parent.mkdir(parents=True)
             bundle.write_text(
